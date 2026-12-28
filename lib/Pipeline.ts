@@ -10,6 +10,7 @@ import { constants } from "buffer";
 import { noop } from "./utils";
 import { getNodeKey } from "./cluster/util";
 import Commander from "./utils/Commander";
+import { kExec } from "./autoPipelining";
 import { interceptHimportPipeline } from "./himport/HimportCoordinator";
 
 /*
@@ -369,6 +370,12 @@ Pipeline.prototype.exec = function (callback: Callback): Promise<Array<any>> {
 
     if (sampleKeys.length) {
       pipelineSlot = generateMultiWithNodes(this.redis, sampleKeys);
+
+      if (pipelineSlot < 0 && this[kExec]) {
+        // A slot moved after the auto pipeline grouped its commands. Send them
+        // anyway: a redirected command leaves the batch and is resent alone.
+        pipelineSlot = calculateSlot(sampleKeys[0]);
+      }
 
       if (pipelineSlot < 0) {
         this.reject(

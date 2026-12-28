@@ -620,7 +620,7 @@ describe("autoPipelining for cluster", () => {
     });
   });
 
-  it("should handle general pipeline rejections", async () => {
+  it("should send commands whose slot moved after they were queued", async () => {
     const cluster = new Cluster(hosts, { enableAutoPipelining: true });
     await new Promise((resolve) => cluster.once("connect", resolve));
 
@@ -629,7 +629,7 @@ describe("autoPipelining for cluster", () => {
     const promise3 = cluster.set("foo2", "bar");
     const promise4 = cluster.set("foo6", "bar");
 
-    // Override slots to induce a failure
+    // Move slots before the pipelines are sent
     const key1Slot = calculateKeySlot("foo1");
     const key2Slot = calculateKeySlot("foo2");
     const key5Slot = calculateKeySlot("foo5");
@@ -637,41 +637,25 @@ describe("autoPipelining for cluster", () => {
     changeSlot(cluster, key1Slot, key2Slot);
     changeSlot(cluster, key2Slot, key5Slot);
 
-    await expect(promise1).to.eventually.be.rejectedWith(
-      "All keys in the pipeline should belong to the same slots allocation group"
-    );
-    await expect(promise2).to.eventually.be.rejectedWith(
-      "All keys in the pipeline should belong to the same slots allocation group"
-    );
-    await expect(promise3).to.eventually.be.rejectedWith(
-      "All keys in the pipeline should belong to the same slots allocation group"
-    );
-    await expect(promise4).to.eventually.be.rejectedWith(
-      "All keys in the pipeline should belong to the same slots allocation group"
-    );
+    expect(await promise1).to.eql("OK");
+    expect(await promise2).to.eql("OK");
+    expect(await promise3).to.eql("OK");
+    expect(await promise4).to.eql("OK");
 
     cluster.disconnect();
   });
 
-  it("should handle general pipeline failures", (done) => {
+  it("should call back commands whose slot moved after they were queued", (done) => {
     const cluster = new Cluster(hosts, { enableAutoPipelining: true });
 
     cluster.once("connect", () => {
       let err1, err2, err3, err4;
 
       function cb() {
-        expect(err1.message).to.eql(
-          "All keys in the pipeline should belong to the same slots allocation group"
-        );
-        expect(err2.message).to.eql(
-          "All keys in the pipeline should belong to the same slots allocation group"
-        );
-        expect(err3.message).to.eql(
-          "All keys in the pipeline should belong to the same slots allocation group"
-        );
-        expect(err4.message).to.eql(
-          "All keys in the pipeline should belong to the same slots allocation group"
-        );
+        expect(err1).to.eql(null);
+        expect(err2).to.eql(null);
+        expect(err3).to.eql(null);
+        expect(err4).to.eql(null);
         expect(cluster.autoPipelineQueueSize).to.eql(0);
 
         cluster.disconnect();
@@ -683,7 +667,7 @@ describe("autoPipelining for cluster", () => {
       cluster.set("foo1", "bar1", (err) => {
         err1 = err;
 
-        if (err1 && err2 && err3 && err4) {
+        if ([err1, err2, err3, err4].every((err) => err !== undefined)) {
           cb();
         }
       });
@@ -693,7 +677,7 @@ describe("autoPipelining for cluster", () => {
       cluster.set("foo2", "bar2", (err) => {
         err2 = err;
 
-        if (err1 && err2 && err3 && err4) {
+        if ([err1, err2, err3, err4].every((err) => err !== undefined)) {
           cb();
         }
       });
@@ -703,7 +687,7 @@ describe("autoPipelining for cluster", () => {
       cluster.set("foo5", "bar5", (err) => {
         err3 = err;
 
-        if (err1 && err2 && err3 && err4) {
+        if ([err1, err2, err3, err4].every((err) => err !== undefined)) {
           cb();
         }
       });
@@ -713,14 +697,14 @@ describe("autoPipelining for cluster", () => {
       cluster.set("foo6", "bar6", (err) => {
         err4 = err;
 
-        if (err1 && err2 && err3 && err4) {
+        if ([err1, err2, err3, err4].every((err) => err !== undefined)) {
           cb();
         }
       });
 
       expect(cluster.autoPipelineQueueSize).to.eql(4);
 
-      // Override slots to induce a failure
+      // Move slots before the pipelines are sent
       const key1Slot = calculateKeySlot("foo1");
       const key2Slot = calculateKeySlot("foo2");
       const key5Slot = calculateKeySlot("foo5");
@@ -729,7 +713,7 @@ describe("autoPipelining for cluster", () => {
     });
   });
 
-  it("should handle general pipeline failures callbacks failure", (done) => {
+  it("should handle callbacks failures when a slot moved after commands were queued", (done) => {
     const cluster = new Cluster(hosts, { enableAutoPipelining: true });
 
     const listeners = process.listeners("uncaughtException");
@@ -740,12 +724,8 @@ describe("autoPipelining for cluster", () => {
 
       process.once("uncaughtException", (err) => {
         expect(err.message).to.eql("ERROR");
-        expect(err1.message).to.eql(
-          "All keys in the pipeline should belong to the same slots allocation group"
-        );
-        expect(err5.message).to.eql(
-          "All keys in the pipeline should belong to the same slots allocation group"
-        );
+        expect(err1).to.eql(null);
+        expect(err5).to.eql(null);
 
         for (const listener of listeners) {
           process.on("uncaughtException", listener);
@@ -933,6 +913,41 @@ describe("autoPipelining for cluster: redirected commands", () => {
         { status: "fulfilled", value: "bar" },
         { status: "fulfilled", value: "stays" },
       ]);
+    } finally {
+      cluster.disconnect();
+    }
+  });
+
+  it("runs each write once when a slot moves before the batch is sent", async () => {
+    const incrs = { foo: 0, a: 0 };
+    serve(30001, (argv) => {
+      if (argv[0] === "incr" && argv[1] === "foo") {
+        return ++incrs.foo;
+      }
+      if (argv[0] === "incr" && argv[1] === "a") {
+        return new Error(`MOVED ${calculateKeySlot("a")} 127.0.0.1:30002`);
+      }
+    });
+    serve(30002, (argv) => {
+      if (argv[0] === "incr" && argv[1] === "foo") {
+        return new Error(`MOVED ${fooSlot} 127.0.0.1:30001`);
+      }
+      if (argv[0] === "incr" && argv[1] === "a") {
+        return ++incrs.a;
+      }
+    });
+
+    const cluster = new Cluster([{ host: "127.0.0.1", port: "30001" }], {
+      enableAutoPipelining: true,
+    });
+    try {
+      await new Promise((resolve) => cluster.once("ready", resolve));
+      const writes = Promise.all([cluster.incr("foo"), cluster.incr("a")]);
+      // What a MOVED reply to an earlier command does
+      cluster.slots[fooSlot] = ["127.0.0.1:30001"];
+      cluster._groupsBySlot[fooSlot] = cluster._groupsIds["127.0.0.1:30001"];
+      expect(await writes).to.eql([1, 1]);
+      expect(incrs).to.eql({ foo: 1, a: 1 });
     } finally {
       cluster.disconnect();
     }
