@@ -8,14 +8,14 @@ import { CommandItem, Respondable } from "../types";
 import { Debug, noop, CONNECTION_CLOSED_ERROR_MSG } from "../utils";
 import { PACKAGE_VERSION } from "../utils/version";
 import DataHandler from "../DataHandler";
+import SubscriptionSet from "../SubscriptionSet";
 import { getHimportBinding } from "../himport/HimportCoordinator";
 import { getMaintNotificationsHandshakeCommand } from "../maintNotifications";
 
 const debug = Debug("connection");
 
-// Commands sent by `readyHandler` to restore the subscriptions, with the
-// condition they restore.
-const resubscribeCommands = new WeakMap<Command, any>();
+// Commands sent by `readyHandler` to restore the subscriptions
+const resubscribeCommands = new WeakSet<Command>();
 
 export interface HandshakeCommand {
   kind:
@@ -372,19 +372,27 @@ function abortTransactionFragments(commandQueue: Deque<CommandItem>) {
 }
 
 // If the server has not answered a resubscribe command, the next connection has
-// to restore the same subscriptions. It sends new commands for them, so the
-// old ones are dropped.
+// to restore its channels. It sends a new command for them, so the old one is
+// dropped. It is in the offline queue if the stream was no longer writable.
 function restoreUnansweredResubscribes(self) {
-  const { commandQueue } = self;
-  for (let i = 0; i < commandQueue.length; ) {
-    const command = commandQueue.peekAt(i).command as Command;
-    const condition = resubscribeCommands.get(command);
-    if (condition) {
-      self.prevCondition = condition;
-      commandQueue.remove(i, 1);
+  for (const queue of [self.commandQueue, self.offlineQueue]) {
+    for (let i = 0; i < queue.length; ) {
+      const command = queue.peekAt(i).command as Command;
+      if (!resubscribeCommands.has(command)) {
+        i++;
+        continue;
+      }
+      if (!self.prevCondition.subscriber) {
+        self.prevCondition = {
+          ...self.prevCondition,
+          subscriber: new SubscriptionSet(),
+        };
+      }
+      for (const channel of command.args) {
+        self.prevCondition.subscriber.add(command.name, channel);
+      }
+      queue.remove(i, 1);
       command.resolve([]);
-    } else {
-      i++;
     }
   }
 }
@@ -516,7 +524,7 @@ export function readyHandler(self, flushOfflineQueue: () => void) {
           const command = new Command(name, channels, {
             replyEncoding: "utf8",
           });
-          resubscribeCommands.set(command, condition);
+          resubscribeCommands.add(command);
           self
             .sendCommand(command)
             .catch((err) => self.silentEmit("error", err));

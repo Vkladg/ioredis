@@ -257,5 +257,42 @@ PROTOCOLS.forEach((protocol, index) => {
         expect(replayed).to.eql(["subscribe news", "psubscribe news.*"]);
       });
     });
+
+    it("keeps the order of an unsubscribe and the replay when the stream is closed before the replay is written", async () => {
+      const received: string[] = [];
+      let connections = 0;
+      const server = new MockServer(basePort + 8, (argv) => {
+        const name = String(argv[0]).toLowerCase();
+        if (name === "info") {
+          if (connections === 2) {
+            // The client becomes ready with a stream that is not writable.
+            redis.stream.end();
+          }
+          return "# Server\r\nredis_version:7.0.0\r\n";
+        }
+        if (name === "subscribe" || name === "unsubscribe") {
+          if (connections > 2) {
+            received.push(name);
+          }
+          return pubSubReply(
+            protocol,
+            name,
+            String(argv[1]),
+            name === "subscribe" ? 1 : 0
+          );
+        }
+        return "OK";
+      });
+      server.on("connect", () => connections++);
+      const redis = client(basePort + 8);
+      await redis.connect();
+      await redis.subscribe("news");
+
+      redis.once("reconnecting", () => redis.unsubscribe("news"));
+      await reconnectAndCollect(redis, server);
+
+      expect(connections).to.eql(3);
+      expect(received).to.eql(["subscribe", "unsubscribe"]);
+    });
   });
 });
