@@ -479,8 +479,9 @@ export function readyHandler(self, flushOfflineQueue: () => void) {
 
     if (self.prevCondition) {
       const condition = self.prevCondition;
-      self.prevCondition = null;
       if (condition.subscriber && self.options.autoResubscribe) {
+        const { connectionEpoch } = self;
+        const replies: Promise<unknown>[] = [];
         // We re-select the previous db first since
         // `SELECT` command is not valid in sub mode.
         if (self.condition.select !== finalSelect) {
@@ -492,16 +493,12 @@ export function readyHandler(self, flushOfflineQueue: () => void) {
         const subscribeChannels = condition.subscriber.channels("subscribe");
         if (subscribeChannels.length) {
           debug("subscribe %d channels", subscribeChannels.length);
-          self
-            .subscribe(subscribeChannels)
-            .catch((err) => self.silentEmit("error", err));
+          replies.push(self.subscribe(subscribeChannels));
         }
         const psubscribeChannels = condition.subscriber.channels("psubscribe");
         if (psubscribeChannels.length) {
           debug("psubscribe %d channels", psubscribeChannels.length);
-          self
-            .psubscribe(psubscribeChannels)
-            .catch((err) => self.silentEmit("error", err));
+          replies.push(self.psubscribe(psubscribeChannels));
         }
         const ssubscribeChannels = condition.subscriber.channels("ssubscribe");
         if (ssubscribeChannels.length) {
@@ -511,13 +508,29 @@ export function readyHandler(self, flushOfflineQueue: () => void) {
             // they were first subscribed and the tracked names carry it.
             // Send them as they are: `self.ssubscribe()` would prefix them a
             // second time.
-            self
-              .sendCommand(
+            replies.push(
+              self.sendCommand(
                 new Command("ssubscribe", [channel], { replyEncoding: "utf8" })
               )
-              .catch((err) => self.silentEmit("error", err));
+            );
           }
         }
+        // Forget the previous subscriptions only once the server has answered.
+        // If this connection closes before that, the next one restores them.
+        Promise.all(
+          replies.map((reply) =>
+            reply.catch((err) => self.silentEmit("error", err))
+          )
+        ).then(() => {
+          if (
+            self.status === "ready" &&
+            self.connectionEpoch === connectionEpoch
+          ) {
+            self.prevCondition = null;
+          }
+        });
+      } else {
+        self.prevCondition = null;
       }
     }
 

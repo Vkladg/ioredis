@@ -204,5 +204,56 @@ PROTOCOLS.forEach((protocol, index) => {
         "app:news",
       ]);
     });
+
+    // Both options reject the commands that were in flight on the closed
+    // connection, the replayed SUBSCRIBE included.
+    [
+      { autoResendUnfulfilledCommands: false },
+      { maxRetriesPerRequest: 0 },
+    ].forEach((options, optionIndex) => {
+      it(`replays subscriptions again when the connection closes before the replay is acknowledged (${Object.keys(
+        options
+      )})`, async () => {
+        const replayed: string[] = [];
+        let connections = 0;
+        const server = new MockServer(
+          basePort + 5 + optionIndex,
+          (argv, socket, flags) => {
+            const name = String(argv[0]).toLowerCase();
+            if (name === "info") {
+              return "# Server\r\nredis_version:7.0.0\r\n";
+            }
+            if (name === "subscribe" || name === "psubscribe") {
+              if (connections === 2) {
+                flags.hang = true;
+                socket.destroy();
+                return;
+              }
+              if (connections > 2) {
+                replayed.push(`${name} ${argv[1]}`);
+              }
+              return pubSubReply(protocol, name, String(argv[1]), 1);
+            }
+            return "OK";
+          }
+        );
+        server.on("connect", () => connections++);
+        const redis = new Redis({
+          port: basePort + 5 + optionIndex,
+          protocol,
+          lazyConnect: true,
+          retryStrategy: () => 40,
+          ...options,
+        });
+        await redis.connect();
+        await redis.subscribe("news");
+        await redis.psubscribe("news.*");
+
+        await reconnectAndCollect(redis, server);
+
+        expect(connections).to.eql(3);
+        expect(replayed).to.eql(["subscribe news", "psubscribe news.*"]);
+      });
+    });
   });
 });
