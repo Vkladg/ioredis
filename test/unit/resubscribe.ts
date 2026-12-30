@@ -205,13 +205,15 @@ PROTOCOLS.forEach((protocol, index) => {
       ]);
     });
 
-    // Both options reject the commands that were in flight on the closed
-    // connection, the replayed SUBSCRIBE included.
+    // The commands in flight on the closed connection are resent with the first
+    // option and rejected with the other two. The subscriptions must be replayed
+    // once in every case.
     [
+      { autoResendUnfulfilledCommands: true },
       { autoResendUnfulfilledCommands: false },
       { maxRetriesPerRequest: 0 },
     ].forEach((options, optionIndex) => {
-      it(`replays subscriptions again when the connection closes before the replay is acknowledged (${Object.keys(
+      it(`replays subscriptions again when the connection closes before the replay is acknowledged (${JSON.stringify(
         options
       )})`, async () => {
         const replayed: string[] = [];

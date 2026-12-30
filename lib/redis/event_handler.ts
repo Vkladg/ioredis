@@ -13,6 +13,10 @@ import { getMaintNotificationsHandshakeCommand } from "../maintNotifications";
 
 const debug = Debug("connection");
 
+// Commands sent by `readyHandler` to restore the subscriptions, with the
+// condition they restore.
+const resubscribeCommands = new WeakMap<Command, any>();
+
 export interface HandshakeCommand {
   kind:
     | "hello"
@@ -367,6 +371,24 @@ function abortTransactionFragments(commandQueue: Deque<CommandItem>) {
   }
 }
 
+// If the server has not answered a resubscribe command, the next connection has
+// to restore the same subscriptions. It sends new commands for them, so the
+// old ones are dropped.
+function restoreUnansweredResubscribes(self) {
+  const { commandQueue } = self;
+  for (let i = 0; i < commandQueue.length; ) {
+    const command = commandQueue.peekAt(i).command as Command;
+    const condition = resubscribeCommands.get(command);
+    if (condition) {
+      self.prevCondition = condition;
+      commandQueue.remove(i, 1);
+      command.resolve([]);
+    } else {
+      i++;
+    }
+  }
+}
+
 export function closeHandler(self) {
   return function () {
     const prevStatus = self.status;
@@ -389,6 +411,7 @@ export function closeHandler(self) {
       if (!self.prevCondition) {
         self.prevCondition = self.condition;
       }
+      restoreUnansweredResubscribes(self);
       if (self.commandQueue.length) {
         self.prevCommandQueue = self.commandQueue;
       }
@@ -479,9 +502,8 @@ export function readyHandler(self, flushOfflineQueue: () => void) {
 
     if (self.prevCondition) {
       const condition = self.prevCondition;
+      self.prevCondition = null;
       if (condition.subscriber && self.options.autoResubscribe) {
-        const { connectionEpoch } = self;
-        const replies: Promise<unknown>[] = [];
         // We re-select the previous db first since
         // `SELECT` command is not valid in sub mode.
         if (self.condition.select !== finalSelect) {
@@ -490,15 +512,24 @@ export function readyHandler(self, flushOfflineQueue: () => void) {
             .select(finalSelect)
             .catch((err) => self.silentEmit("error", err));
         }
+        const resubscribe = (name: string, channels: string[]) => {
+          const command = new Command(name, channels, {
+            replyEncoding: "utf8",
+          });
+          resubscribeCommands.set(command, condition);
+          self
+            .sendCommand(command)
+            .catch((err) => self.silentEmit("error", err));
+        };
         const subscribeChannels = condition.subscriber.channels("subscribe");
         if (subscribeChannels.length) {
           debug("subscribe %d channels", subscribeChannels.length);
-          replies.push(self.subscribe(subscribeChannels));
+          resubscribe("subscribe", subscribeChannels);
         }
         const psubscribeChannels = condition.subscriber.channels("psubscribe");
         if (psubscribeChannels.length) {
           debug("psubscribe %d channels", psubscribeChannels.length);
-          replies.push(self.psubscribe(psubscribeChannels));
+          resubscribe("psubscribe", psubscribeChannels);
         }
         const ssubscribeChannels = condition.subscriber.channels("ssubscribe");
         if (ssubscribeChannels.length) {
@@ -508,29 +539,9 @@ export function readyHandler(self, flushOfflineQueue: () => void) {
             // they were first subscribed and the tracked names carry it.
             // Send them as they are: `self.ssubscribe()` would prefix them a
             // second time.
-            replies.push(
-              self.sendCommand(
-                new Command("ssubscribe", [channel], { replyEncoding: "utf8" })
-              )
-            );
+            resubscribe("ssubscribe", [channel]);
           }
         }
-        // Forget the previous subscriptions only once the server has answered.
-        // If this connection closes before that, the next one restores them.
-        Promise.all(
-          replies.map((reply) =>
-            reply.catch((err) => self.silentEmit("error", err))
-          )
-        ).then(() => {
-          if (
-            self.status === "ready" &&
-            self.connectionEpoch === connectionEpoch
-          ) {
-            self.prevCondition = null;
-          }
-        });
-      } else {
-        self.prevCondition = null;
       }
     }
 
